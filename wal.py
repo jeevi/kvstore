@@ -3,12 +3,13 @@ import json, os, threading, zlib
 class WAL:
     def __init__(self, path):
         self.path = path
-        self.lock = threading.Lock()
+        self.read_lock = threading.Lock()
+        self.write_lock = threading.Lock()
         self.seq = 0
         open(self.path, "ab").close()
 
     def append(self, op, key, value=None):
-        with self.lock:
+        with self.write_lock:
             self.seq += 1
             entry = {"seq": self.seq, "op": op, "key": key, "value": value}
             payload = json.dumps(entry)
@@ -19,16 +20,33 @@ class WAL:
                 os.fsync(f.fileno())
             return self.seq
 
+    def _parse(self, line: bytes):
+        if not line.endswith(b"\n"):
+            return None
+        try:
+            crc, payload = line[:-1].decode().split("\t", 1)
+            if zlib.crc32(payload.encode()) != int(crc):
+                return None
+            return json.loads(payload)
+        except ValueError:
+            return None
+
     def replay(self):
-        with open(self.path, "r") as f:
-            for line in f:
-                crc, payload = line.rstrip("\n").split("\t", 1)
-                crc = int(crc)
-                if zlib.crc32(payload.encode()) != crc:
-                    raise ValueError("CRC mismatch")
-                try:
-                    payload = json.loads(payload.strip())
-                except json.JSONDecodeError:
-                    raise ValueError("Invalid JSON")
-                yield payload
-            self.seq = max(self.seq, payload["seq"])
+        with self.read_lock:
+            entries, good_end = [], 0
+            with open(self.path, "rb") as f:
+                while line := f.readline():
+                    entry = self._parse(line)
+                    if entry is None:
+                        if f.read().strip():
+                            raise ValueError(f"WAL corrupted at byte {good_end}")
+                        break
+                    entries.append(entry)
+                    good_end += len(line)
+                    self.seq = entry["seq"]
+            if good_end < os.path.getsize(self.path):
+                with open(self.path, "r+b") as f:
+                    f.truncate(good_end)
+                    f.flush()
+                    os.fsync(f.fileno())
+            return entries
