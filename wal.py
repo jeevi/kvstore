@@ -8,17 +8,30 @@ class WAL:
         self.seq = 0
         open(self.path, "ab").close()
 
+    def _write(self, entry):
+        payload = json.dumps(entry)
+        crc = zlib.crc32(payload.encode())
+        with open(self.path, "a") as f:
+            f.write(f"{crc}\t{payload}\n")
+            f.flush()
+            os.fsync(f.fileno())
+
     def append(self, op, key, value=None):
         with self.write_lock:
             self.seq += 1
             entry = {"seq": self.seq, "op": op, "key": key, "value": value}
-            payload = json.dumps(entry)
-            crc = zlib.crc32(payload.encode())
-            with open(self.path, "a") as f:
-                f.write(f"{crc}\t{payload}\n")
-                f.flush()
-                os.fsync(f.fileno())
+            self._write(entry)
             return self.seq
+
+    def append_replicated(self, entry):
+        with self.write_lock:
+            if entry['seq'] <= self.seq:
+                return # already have it.
+            if entry['seq'] != self.seq + 1:
+                raise ValueError(f"got {entry['seq']}, but needed {self.seq}")
+            self._write(entry)
+            self.seq = entry['seq']
+            return True
 
     def _parse(self, line: bytes):
         if not line.endswith(b"\n"):
@@ -53,14 +66,13 @@ class WAL:
 
     def read_after(self, seq, limit=100):
         out = []
-        with self.read_lock:
-            with open(self.path, "rb") as f:
-                for line in f:
-                    entry = self._parse(line)
-                    if entry is None:
+        with open(self.path, "rb") as f:
+            for line in f:
+                entry = self._parse(line)
+                if entry is None:
+                    break
+                if entry["seq"] > seq:
+                    out.append(entry)
+                    if len(out) >= limit:
                         break
-                    if entry["seq"] > seq:
-                        out.append(entry)
-                        if len(out) >= limit:
-                            break
         return out
