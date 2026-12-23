@@ -3,10 +3,16 @@ import uvicorn
 from in_memory_store import InMemoryStore
 from models import KeyValue
 from wal import WAL
+from threading import Lock
+import os
+
 app = FastAPI()
+ROLE = os.getenv("ROLE", "leader")
+WAL_PATH = os.environ.get("WAL_PATH", "wal.log")
 
 store = InMemoryStore()
-wal = WAL("wal.log")
+wal = WAL(WAL_PATH)
+wal_lock = Lock()
 
 def recover():
     for entry in wal.replay():
@@ -23,9 +29,12 @@ def read_root():
 
 @app.put("/kv/{key}")
 def put_kv(key: str, body: KeyValue):
-    store.set(key, body.value)
-    wal.append("put", key, body.value)
-    return {"message": "Key-value pair stored successfully"}
+    if ROLE != "leader":
+        raise HTTPException(status_code=403, detail="Not allowed to write on non-leader")
+    with wal_lock:
+        wal.append("put", key, body.value)
+        store.set(key, body.value)
+        return {"message": "Key-value pair stored successfully"}
 
 @app.get("/kv/{key}")
 def get_kv(key: str):
@@ -36,11 +45,15 @@ def get_kv(key: str):
 
 @app.delete("/kv/{key}")
 def delete_kv(key: str):
-    value = store.pop(key, None)
-    if value is None:
-        raise HTTPException(status_code=404, detail="Key not found")
-    wal.append("delete", key)
-    return {"message": "Key-value pair deleted successfully"}
+    if ROLE != "leader":
+        raise HTTPException(status_code=403, detail="Not allowed to write on non-leader")
+    with wal_lock:
+        value = store.pop(key, None)
+        if value is None:
+            raise HTTPException(status_code=404, detail="Key not found")
+        wal.append("delete", key)
+        return {"message": "Key-value pair deleted successfully"}
 
-if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+@app.get("/log")
+def get_log(after: int = 0, limit: int = 100):
+    return wal.read_after(after, limit)

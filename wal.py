@@ -50,3 +50,17 @@ class WAL:
                     f.flush()
                     os.fsync(f.fileno())
             return entries
+
+    def read_after(self, seq, limit=100):
+        out = []
+        with self.read_lock:
+            with open(self.path, "rb") as f:
+                for line in f:
+                    entry = self._parse(line)
+                    if entry is None:
+                        break
+                    if entry["seq"] > seq:
+                        out.append(entry)
+                        if len(out) >= limit:
+                            break
+        return out
