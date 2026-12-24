@@ -11,7 +11,11 @@ app = FastAPI()
 ROLE = os.getenv("ROLE", "leader")
 WAL_PATH = os.environ.get("WAL_PATH", "wal.log")
 LEADER_URL = os.getenv("LEADER_URL")
+SYNC = os.getenv("SYNC", "0") == "1"
+SYNC_TIMEOUT = float(os.getenv("SYNC_TIMEOUT", "2"))
 
+ack_condition = threading.Condition()
+acked_seq = 0
 store = InMemoryStore()
 wal = WAL(WAL_PATH)
 wal_lock = Lock()
@@ -42,11 +46,22 @@ def follow():
                 if wal.append_replicated(entry):
                     apply(entry)
         if not entries:
-            time.sleep(0.1)
+            time.sleep(5)
 
 
 if ROLE == 'follower':
     threading.Thread(target=follow, daemon=True).start()
+
+def record_ack(seq):
+    global acked_seq
+    while ack_condition:
+        if acked_seq > seq:
+            acked_seq = seq
+            ack_condition.notify_all()
+
+def wait_for_ack():
+    with ack_condition:
+        ack_condition.wait_for(lambda: acked_seq >= seq, timeout=timeout)
 
 @app.get("/")
 def read_root():
@@ -57,9 +72,11 @@ def put_kv(key: str, body: KeyValue):
     if ROLE != "leader":
         raise HTTPException(status_code=403, detail="Not allowed to write on non-leader")
     with wal_lock:
-        wal.append("put", key, body.value)
+        seq = wal.append("put", key, body.value)
         store.set(key, body.value)
-        return {"message": "Key-value pair stored successfully"}
+    if SYNC and not wait_for_ack(seq, SYNC_TIMEOUT):
+        raise HTTPException(503, "applied on leader, not confirmed by follower")
+    return {"message": "Key-value pair stored successfully"}
 
 @app.get("/kv/{key}")
 def get_kv(key: str):
@@ -76,10 +93,13 @@ def delete_kv(key: str):
         value = store.get(key)
         if value is None:
             raise HTTPException(status_code=404, detail="Key not found")
-        wal.append("delete", key)
+        seq = wal.append("delete", key)
         store.pop(key, None)
-        return {"message": "Key-value pair deleted successfully"}
+    if SYNC and not wait_for_ack(seq, SYNC_TIMEOUT):
+        raise HTTPException(503, "applied on leader, not confirmed by follower")
+    return {"message": "Key-value pair deleted successfully"}
 
 @app.get("/log")
 def get_log(after: int = 0, limit: int = 100):
+    record_ack(after)
     return wal.read_after(after, limit)
