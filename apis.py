@@ -46,7 +46,7 @@ def follow():
                 if wal.append_replicated(entry):
                     apply(entry)
         if not entries:
-            time.sleep(5)
+            time.sleep(1)
 
 
 if ROLE == 'follower':
@@ -54,14 +54,14 @@ if ROLE == 'follower':
 
 def record_ack(seq):
     global acked_seq
-    while ack_condition:
-        if acked_seq > seq:
+    with ack_condition:
+        if seq > acked_seq:
             acked_seq = seq
             ack_condition.notify_all()
 
-def wait_for_ack():
+def wait_for_ack(seq, timeout):
     with ack_condition:
-        ack_condition.wait_for(lambda: acked_seq >= seq, timeout=timeout)
+        return ack_condition.wait_for(lambda: acked_seq >= seq, timeout=timeout)
 
 @app.get("/")
 def read_root():
